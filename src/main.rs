@@ -12,6 +12,9 @@ struct AppModel {
     position: Option<gst::ClockTime>, // Position of the clip
     duration: Option<gst::ClockTime>, // Duration of the clip
     adjustment: gtk::Adjustment,    // Needed for the scale/slider
+    video_info_buffer: gtk::TextBuffer, // Here we're going to store the video tags information as text
+    audio_info_buffer: gtk::TextBuffer, // Here we're going to store the audio tags information as text
+    text_info_buffer: gtk::TextBuffer, // Here we're going to store the text tags information as text
     _bus_watch_guard: Option<gst::bus::BusWatchGuard>, // Needed so that the BusWatchGuard for the DurationChanged message is not dropped
 }
 
@@ -25,6 +28,10 @@ enum Msg {
     UpdateDuration,
     InvalidatePosition,
     InvalidateDuration,
+    VideoTagsChanged,
+    AudioTagsChanged,
+    TextTagsChanged,
+    SeekTo(f64),
 }
 
 // ----------- COMPONENT -----------
@@ -56,6 +63,12 @@ impl SimpleComponent for AppModel {
                     set_adjustment: &model.adjustment,// Manage the Scale with the adjustment saved in our model
                     set_digits: 0,
                     set_draw_value: false,
+
+                    connect_change_value[sender] => move |_, _, value| {
+                        sender.input(Msg::SeekTo(value));
+
+                        glib::Propagation::Stop
+                    },
 
                     #[watch]
                     set_visible: matches!(model.state, gst::State::Playing | gst::State::Paused),
@@ -96,8 +109,42 @@ impl SimpleComponent for AppModel {
                         gtk::Image::from_icon_name("media-playback-stop"),
                         connect_clicked => Msg::Stop,
                     },
-
                 },
+
+                gtk::Box {
+                    set_orientation: gtk::Orientation::Horizontal,
+                    set_spacing: 10,
+
+                    #[watch]
+                    set_visible: matches!(model.state, gst::State::Playing | gst::State::Paused),
+
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        gtk::TextView {
+                            set_buffer: Some(&model.video_info_buffer),
+                        }
+                    },
+
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        gtk::TextView {
+                            set_buffer: Some(&model.audio_info_buffer),
+                        }
+                    },
+
+                    gtk::ScrolledWindow {
+                        set_hexpand: true,
+                        set_vexpand: true,
+
+                        gtk::TextView {
+                            set_buffer: Some(&model.text_info_buffer),
+                        }
+                    },
+                }
             }
         }
     }
@@ -140,8 +187,45 @@ impl SimpleComponent for AppModel {
                 })
                 .expect("Failed to add watch guard for DurationChanged");
 
-            model._bus_watch_guard = Some(guard); // If we don't save the guard in this step, rust will drop the variable
+            // If we don't save the guard in this step, rust will drop the variable
             // and if the guard is dropped then gstreamer will silently remove this watch and the message is never sent
+            model._bus_watch_guard = Some(guard);
+        }
+
+        // Add a callback when the element playbin sends a notification (Element signal)
+        {
+            let sender = sender.clone();
+
+            model
+                .playbin
+                .connect("video-tags-changed", false, move |_| {
+                    sender.input(Msg::VideoTagsChanged);
+                    None
+                });
+        }
+
+        // Add a callback when the element playbin sends a notification (Element signal)
+        {
+            let sender = sender.clone();
+
+            model
+                .playbin
+                .connect("audio-tags-changed", false, move |_| {
+                    sender.input(Msg::AudioTagsChanged);
+
+                    None
+                });
+        }
+
+        // Add a callback when the element playbin sends a notification (Element signal)
+        {
+            let sender = sender.clone();
+
+            model.playbin.connect("text-tags-changed", false, move |_| {
+                sender.input(Msg::TextTagsChanged);
+
+                None
+            });
         }
 
         let widgets = view_output!();
@@ -194,6 +278,128 @@ impl SimpleComponent for AppModel {
             Msg::InvalidateDuration => {
                 self.duration = None;
             }
+            Msg::VideoTagsChanged => {
+                use std::fmt::Write; // Import the write! macro
+
+                self.video_info_buffer.set_text(""); // Clean previous text
+
+                let n_video = self.playbin.property::<i32>("n-video"); // Get number of video-streams
+
+                let mut total_str = String::new(); // Create a new string for saving the data
+
+                for i in 0..n_video {
+                    write!(&mut total_str, "video stream {i}:\n").unwrap(); // Write data into the string
+
+                    // emit_by_name is a function we can use to call/execute Element Actions,
+                    // so we need to check how to use it with "gst-inspect-1.0 playbin":
+                    //
+                    // Element Actions:
+                    // ...
+                    // "get-video-tags" -> GstTagList  * :  g_signal_emit_by_name (element, "get-video-tags", gint arg0, GstTagList * * p_return_value);
+                    // ...
+                    //
+                    // So, we pass/translate the arguments of g_signal_emit_by_name in the following way:
+                    //
+                    // For the first one instead of function(object, ...) we do object.function(...)
+                    // Second one is the same
+                    // The generic type (<Option<gst::TagList>>) specifies the expected return value.
+                    //
+                    // So we pass the rest (in this case it's only one parameter, arg0) as a vec:
+                    // &[&i]
+
+                    let response = self
+                        .playbin
+                        .emit_by_name::<Option<gst::TagList>>("get-video-tags", &[&i]); // Get tag list of stream #i
+
+                    if let Some(tags) = response {
+                        // If the taglist contains a VideoCodec tag, write the value inside the tag into the string
+                        // and if not, write "<No tag>"
+                        match tags.get::<gst::tags::VideoCodec>() {
+                            Some(val) => {
+                                write!(&mut total_str, "\tcodec: {}\n", val.get()).unwrap()
+                            }
+                            None => write!(&mut total_str, "\tcodec: <No tag>\n").unwrap(),
+                        }
+                    }
+                }
+
+                // Finally, save all the data into the corresponding TextView buffer
+                self.video_info_buffer.insert_at_cursor(&total_str);
+            }
+            Msg::AudioTagsChanged => {
+                // Same as VideoTagsChanged
+                use std::fmt::Write;
+
+                self.audio_info_buffer.set_text("");
+
+                let n_audio = self.playbin.property::<i32>("n-audio");
+
+                let mut total_str = String::new();
+                for i in 0..n_audio {
+                    write!(&mut total_str, "audio stream {i}:\n").unwrap();
+
+                    let response = self
+                        .playbin
+                        .emit_by_name::<Option<gst::TagList>>("get-audio-tags", &[&i]);
+
+                    if let Some(tags) = response {
+                        match tags.get::<gst::tags::LanguageCode>() {
+                            Some(val) => {
+                                write!(&mut total_str, "\tlanguage: {}\n", val.get()).unwrap()
+                            }
+                            None => write!(&mut total_str, "\tlanguage: <No tag>\n").unwrap(),
+                        }
+
+                        match tags.get::<gst::tags::Bitrate>() {
+                            Some(val) => {
+                                write!(&mut total_str, "\tbitrate: {}\n", val.get()).unwrap()
+                            }
+                            None => write!(&mut total_str, "\tbitrate: <No tag>\n").unwrap(),
+                        }
+                    }
+                }
+
+                self.audio_info_buffer.insert_at_cursor(&total_str);
+            }
+            Msg::TextTagsChanged => {
+                // Same as VideoTagsChanged
+                use std::fmt::Write;
+
+                self.text_info_buffer.set_text("");
+
+                let n_text = self.playbin.property::<i32>("n-text");
+
+                let mut total_str = String::new();
+                for i in 0..n_text {
+                    write!(&mut total_str, "subtitle stream {i}:\n").unwrap();
+
+                    let response = self
+                        .playbin
+                        .emit_by_name::<Option<gst::TagList>>("get-text-tags", &[&i]);
+
+                    if let Some(tags) = response {
+                        match tags.get::<gst::tags::LanguageCode>() {
+                            Some(val) => {
+                                write!(&mut total_str, "\tlanguage: {}\n", val.get()).unwrap()
+                            }
+                            None => write!(&mut total_str, "\tlanguage: <No tag>\n").unwrap(),
+                        };
+                    }
+                }
+
+                self.text_info_buffer.insert_at_cursor(&total_str);
+            }
+            Msg::SeekTo(val) => {
+                match self.playbin.seek_simple(
+                    gst::SeekFlags::FLUSH | gst::SeekFlags::KEY_UNIT,
+                    gst::ClockTime::from_seconds_f64(val),
+                ) {
+                    Ok(_) => (),
+                    Err(e) => {
+                        eprintln!("Failed to seek.\n{e}");
+                    }
+                }
+            }
         }
     }
 }
@@ -240,6 +446,11 @@ fn main() {
         0.0,
     );
 
+    //TextBuffers for holding the tags info
+    let video_info_buffer = gtk::TextBuffer::new(None);
+    let audio_info_buffer = gtk::TextBuffer::new(None);
+    let text_info_buffer = gtk::TextBuffer::new(None);
+
     //Create the model and run the application
     app.run::<AppModel>(AppModel {
         paintable,
@@ -248,6 +459,9 @@ fn main() {
         position: None,
         duration: None,
         adjustment,
+        video_info_buffer,
+        audio_info_buffer,
+        text_info_buffer,
         _bus_watch_guard: None,
     });
 }
